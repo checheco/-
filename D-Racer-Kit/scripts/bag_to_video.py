@@ -1,20 +1,29 @@
 #!/usr/bin/env python3
 """Export a CompressedImage topic from a rosbag2 (sqlite3 .db3) to MP4/PNG.
 
-The .db3 is CDR-serialized binary, so it cannot be viewed directly. This reads
-the bag with rosbag2_py, decodes the JPEG frames, and writes an MP4 (and,
-optionally, individual PNG frames) that you can open in any video player.
+The .db3 is CDR-serialized binary, so it cannot be viewed directly. This decodes
+the JPEG frames and writes an MP4 (and, optionally, individual PNG frames) that
+you can open in any video player.
 
-Run on the D3-G (or any ROS2 Humble machine), then copy the MP4 out if needed:
-    source /opt/ros/humble/setup.bash
-    source install/setup.bash                 # for message types
+Two backends are supported and auto-selected:
+  * rosbag2_py  - on the D3-G / any ROS2 Humble machine (no extra install).
+  * rosbags     - pure Python, NO ROS2 needed (works on macOS/Windows).
+                  install:  pip install rosbags opencv-python numpy
+
+Usage:
+    # D3-G:
+    source /opt/ros/humble/setup.bash && source install/setup.bash
     python3 scripts/bag_to_video.py bagfile/bag_20260701_085726
+
+    # Local laptop (no ROS2), after pip install rosbags opencv-python numpy:
+    python3 scripts/bag_to_video.py D-Racer-Kit/bagfile/bag_20260701_135527
+
     # options:
     python3 scripts/bag_to_video.py <bag_dir> --topic /camera/image/compressed \
-        --output out.mp4 --frames-dir frames --fps auto
+        --output out.mp4 --frames-dir frames --fps auto --backend auto
 
 Notes
-    * Playback FPS defaults to the real recorded rate (from message timestamps);
+    * Playback FPS defaults to the real recorded rate (from bag timestamps);
       pass --fps <N> to force a fixed rate.
     * Pass either the bag DIRECTORY (containing metadata.yaml) or a .db3 file.
 """
@@ -25,10 +34,6 @@ import sys
 import cv2
 import numpy as np
 
-import rclpy.serialization
-import rosbag2_py
-from sensor_msgs.msg import CompressedImage
-
 
 def resolve_bag_dir(path):
     # rosbag2 wants the directory that holds metadata.yaml.
@@ -37,7 +42,12 @@ def resolve_bag_dir(path):
     return os.path.abspath(path)
 
 
-def open_reader(bag_dir):
+def read_with_rosbag2_py(bag_dir, topic):
+    """Yield (jpeg_bytes, t_ns) using the ROS2 rosbag2_py backend."""
+    import rclpy.serialization
+    import rosbag2_py
+    from sensor_msgs.msg import CompressedImage
+
     reader = rosbag2_py.SequentialReader()
     storage = rosbag2_py.StorageOptions(uri=bag_dir, storage_id='sqlite3')
     conv = rosbag2_py.ConverterOptions(
@@ -45,7 +55,64 @@ def open_reader(bag_dir):
         output_serialization_format='cdr',
     )
     reader.open(storage, conv)
-    return reader
+    types = {t.name: t.type for t in reader.get_all_topics_and_types()}
+    _check_topic(topic, types)
+    while reader.has_next():
+        t_topic, data, t_ns = reader.read_next()
+        if t_topic != topic:
+            continue
+        msg = rclpy.serialization.deserialize_message(data, CompressedImage)
+        yield bytes(msg.data), t_ns
+
+
+def read_with_rosbags(bag_dir, topic):
+    """Yield (jpeg_bytes, t_ns) using the pure-Python rosbags backend."""
+    from pathlib import Path
+    from rosbags.highlevel import AnyReader
+
+    # rosbag2 bags don't embed type definitions, so supply a ROS2 Humble
+    # typestore (covers sensor_msgs/CompressedImage and other standard types).
+    kwargs = {}
+    try:
+        from rosbags.typesys import Stores, get_typestore
+        kwargs['default_typestore'] = get_typestore(Stores.ROS2_HUMBLE)
+    except Exception:  # noqa: BLE001  (older rosbags: ships types by default)
+        pass
+
+    with AnyReader([Path(bag_dir)], **kwargs) as reader:
+        types = {c.topic: c.msgtype for c in reader.connections}
+        _check_topic(topic, types)
+        conns = [c for c in reader.connections if c.topic == topic]
+        for conn, t_ns, raw in reader.messages(connections=conns):
+            msg = reader.deserialize(raw, conn.msgtype)
+            yield bytes(bytearray(msg.data)), t_ns
+
+
+def _check_topic(topic, types):
+    if topic not in types:
+        sys.exit(f'topic {topic} not in bag. Available:\n  ' + '\n  '.join(sorted(types)))
+    if 'CompressedImage' not in types[topic]:
+        print(f'WARNING: {topic} is {types[topic]}, expected CompressedImage.', file=sys.stderr)
+
+
+def pick_backend(name):
+    if name == 'rosbag2_py':
+        return read_with_rosbag2_py
+    if name == 'rosbags':
+        return read_with_rosbags
+    # auto: prefer ROS2 if present, else pure-python.
+    try:
+        import rosbag2_py  # noqa: F401
+        return read_with_rosbag2_py
+    except ImportError:
+        pass
+    try:
+        import rosbags  # noqa: F401
+        return read_with_rosbags
+    except ImportError:
+        sys.exit('No backend available. Install one:\n'
+                 '  ROS2:  source /opt/ros/humble/setup.bash\n'
+                 '  local: pip install rosbags opencv-python numpy')
 
 
 def main():
@@ -56,19 +123,14 @@ def main():
     parser.add_argument('--output', default=None, help='output mp4 path (default: <bag>_<topic>.mp4)')
     parser.add_argument('--frames-dir', default=None, help='also dump PNG frames here')
     parser.add_argument('--fps', default='auto', help='"auto" (from timestamps) or a number')
+    parser.add_argument('--backend', default='auto', choices=['auto', 'rosbag2_py', 'rosbags'])
     args = parser.parse_args()
 
     bag_dir = resolve_bag_dir(args.bag)
     if not os.path.isdir(bag_dir):
         sys.exit(f'bag directory not found: {bag_dir}')
 
-    reader = open_reader(bag_dir)
-    types = {t.name: t.type for t in reader.get_all_topics_and_types()}
-    if args.topic not in types:
-        sys.exit(f'topic {args.topic} not in bag. Available:\n  ' + '\n  '.join(sorted(types)))
-    if types[args.topic] != 'sensor_msgs/msg/CompressedImage':
-        print(f'WARNING: {args.topic} is {types[args.topic]}, expected CompressedImage.',
-              file=sys.stderr)
+    read = pick_backend(args.backend)
 
     out_path = args.output or f'{bag_dir.rstrip("/")}_{args.topic.strip("/").replace("/", "_")}.mp4'
     if args.frames_dir:
@@ -76,12 +138,8 @@ def main():
 
     frames = []       # decoded BGR frames
     stamps_ns = []    # bag receive timestamps
-    while reader.has_next():
-        topic, data, t_ns = reader.read_next()
-        if topic != args.topic:
-            continue
-        msg = rclpy.serialization.deserialize_message(data, CompressedImage)
-        buf = np.frombuffer(msg.data, dtype=np.uint8)
+    for jpeg, t_ns in read(bag_dir, args.topic):
+        buf = np.frombuffer(jpeg, dtype=np.uint8)
         frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
         if frame is None:
             continue
@@ -115,6 +173,7 @@ def main():
             cv2.imwrite(os.path.join(args.frames_dir, f'frame_{i:05d}.png'), frame)
     writer.release()
 
+    print(f'backend   : {read.__name__}')
     print(f'topic     : {args.topic}')
     print(f'frames    : {len(frames)}  ({w}x{h})')
     print(f'fps       : {fps}')
