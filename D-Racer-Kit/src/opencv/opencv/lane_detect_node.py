@@ -59,6 +59,18 @@ class LaneDetectNode(Node):
         self.declare_parameter('per_lane_conf', False)
         self.declare_parameter('use_median', False)
         self.declare_parameter('do_polyfit', False)
+        # ROI shape + single-line fallback width (tune 2-line sections live)
+        self.declare_parameter('trap_top_w', -1.0)
+        self.declare_parameter('trap_bot_w', -1.0)
+        self.declare_parameter('lane_width_default', -1.0)
+        self.declare_parameter('min_contour_area', -1)
+        self.declare_parameter('morph_kernel', -1)
+        # orange hue band (for orange-tape tracks; tune to track lighting)
+        self.declare_parameter('use_orange', False)
+        self.declare_parameter('orange_h_lo', -1)
+        self.declare_parameter('orange_h_hi', -1)
+        self.declare_parameter('orange_s_min', -1)
+        self.declare_parameter('orange_v_min', -1)
 
         gp = self.get_parameter
         subscribe_topic = str(gp('subscribe_topic').value)
@@ -92,6 +104,26 @@ class LaneDetectNode(Node):
             overrides['use_median'] = True
         if bool(gp('do_polyfit').value):
             overrides['do_polyfit'] = True
+        if float(gp('trap_top_w').value) >= 0:
+            overrides['trap_top_w'] = float(gp('trap_top_w').value)
+        if float(gp('trap_bot_w').value) >= 0:
+            overrides['trap_bot_w'] = float(gp('trap_bot_w').value)
+        if float(gp('lane_width_default').value) >= 0:
+            overrides['lane_width_default'] = float(gp('lane_width_default').value)
+        if int(gp('min_contour_area').value) >= 0:
+            overrides['min_contour_area'] = int(gp('min_contour_area').value)
+        if int(gp('morph_kernel').value) >= 0:
+            overrides['morph_kernel'] = int(gp('morph_kernel').value)
+        if bool(gp('use_orange').value):
+            overrides['use_orange'] = True
+        if int(gp('orange_h_lo').value) >= 0:
+            overrides['orange_h_lo'] = int(gp('orange_h_lo').value)
+        if int(gp('orange_h_hi').value) >= 0:
+            overrides['orange_h_hi'] = int(gp('orange_h_hi').value)
+        if int(gp('orange_s_min').value) >= 0:
+            overrides['orange_s_min'] = int(gp('orange_s_min').value)
+        if int(gp('orange_v_min').value) >= 0:
+            overrides['orange_v_min'] = int(gp('orange_v_min').value)
 
         self.mode = mode
         self.cfg = make_cfg(mode, **overrides)
