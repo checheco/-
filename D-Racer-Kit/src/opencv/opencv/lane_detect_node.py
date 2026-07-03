@@ -5,20 +5,29 @@ debug overlay image plus periodic lane-state logs. It NEVER publishes /control
 or commands the vehicle. Intended to run alongside MANUAL joystick driving so
 the driver can watch lane detection on the real track.
 
+Recording: the joystick START button toggles Joystick.is_recording (in
+joystick_node). This node mirrors that flag to record the overlay video to an
+MP4 file. Each START->STOP cycle writes a new lane_<mode>_<timestamp>.mp4, so a
+single drive can produce multiple clips (same UX as the bag recorder).
+
 Topics:
   sub : /camera/image/compressed  (sensor_msgs/CompressedImage)
+  sub : joystick                  (joystick_msgs/Joystick)  # is_recording flag
   pub : /lane/debug/compressed    (sensor_msgs/CompressedImage)  # overlay
 Params:
-  mode (M1..M6) + per-axis overrides (roi_top_frac, split_ref, heading_method,
-  min_aspect, min_length, dynamic_roi, per_lane_conf, use_median, do_polyfit),
-  debug_scale, jpeg_quality, log_hz.
+  mode (M1..M6) + per-axis overrides, debug_scale, jpeg_quality, log_hz,
+  record (bool), record_dir, record_fps.
 """
+import os
+from datetime import datetime
+
 import cv2
 import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CompressedImage
+from joystick_msgs.msg import Joystick
 
 from opencv.lane_core import LanePipeline, make_cfg
 
@@ -28,13 +37,18 @@ class LaneDetectNode(Node):
         super().__init__('lane_detect_node')
 
         self.declare_parameter('subscribe_topic', '/camera/image/compressed')
+        self.declare_parameter('joystick_topic', 'joystick')
         self.declare_parameter('debug_topic', '/lane/debug/compressed')
         self.declare_parameter('mode', 'M2')
         self.declare_parameter('jpeg_quality', 80)
         self.declare_parameter('debug_scale', 2.0)
         self.declare_parameter('log_hz', 2.0)
         self.declare_parameter('publish_debug', True)
-        # per-axis overrides (use sentinel to mean "unset -> preset default")
+        # recording (START button on the joystick toggles Joystick.is_recording)
+        self.declare_parameter('record', True)
+        self.declare_parameter('record_dir', '')
+        self.declare_parameter('record_fps', 30.0)
+        # per-axis overrides (sentinels mean "unset -> preset default")
         self.declare_parameter('roi_top_frac', -1.0)
         self.declare_parameter('split_ref', '')
         self.declare_parameter('heading_method', '')
@@ -47,12 +61,16 @@ class LaneDetectNode(Node):
 
         gp = self.get_parameter
         subscribe_topic = str(gp('subscribe_topic').value)
+        joystick_topic = str(gp('joystick_topic').value)
         self.debug_topic = str(gp('debug_topic').value)
         mode = str(gp('mode').value)
         self.jpeg_quality = int(gp('jpeg_quality').value)
         self.debug_scale = float(gp('debug_scale').value)
         self.log_hz = float(gp('log_hz').value)
         self.publish_debug = bool(gp('publish_debug').value)
+        self.record_enabled = bool(gp('record').value)
+        self.record_dir = os.path.expanduser(str(gp('record_dir').value)) or os.getcwd()
+        self.record_fps = float(gp('record_fps').value)
 
         overrides = {}
         if float(gp('roi_top_frac').value) >= 0:
@@ -74,8 +92,14 @@ class LaneDetectNode(Node):
         if bool(gp('do_polyfit').value):
             overrides['do_polyfit'] = True
 
+        self.mode = mode
         self.cfg = make_cfg(mode, **overrides)
         self.pipeline = LanePipeline(self.cfg)
+
+        # recording state
+        self._want_record = False
+        self._writer = None
+        self._rec_path = None
 
         image_qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST, depth=10,
@@ -84,6 +108,8 @@ class LaneDetectNode(Node):
         self.sub = self.create_subscription(
             CompressedImage, subscribe_topic, self.image_callback, image_qos)
         self.debug_pub = self.create_publisher(CompressedImage, self.debug_topic, image_qos)
+        if self.record_enabled:
+            self.create_subscription(Joystick, joystick_topic, self.joystick_callback, 10)
 
         self._last_log = self.get_clock().now()
         self._log_period = 1.0 / self.log_hz if self.log_hz > 0 else 0.0
@@ -91,23 +117,27 @@ class LaneDetectNode(Node):
         self.get_logger().info(
             f'lane_detect_node: sub={subscribe_topic} debug={self.debug_topic} '
             f'mode={self.cfg.name} overrides={overrides} publish_debug={self.publish_debug} '
+            f'record={self.record_enabled} record_dir={self.record_dir} '
             '(perception-only; never publishes /control)'
         )
 
+    def joystick_callback(self, msg: Joystick):
+        # Mirror the START-button recording flag from joystick_node.
+        self._want_record = bool(msg.is_recording)
+
     def image_callback(self, msg: CompressedImage):
-        buf = np.frombuffer(msg.data, dtype=np.uint8)
-        frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        frame = cv2.imdecode(np.frombuffer(msg.data, dtype=np.uint8), cv2.IMREAD_COLOR)
         if frame is None:
             self.get_logger().warning('Failed to decode compressed image')
             return
 
         overlay, state = self.pipeline.process(frame)
+        out = overlay
+        if self.debug_scale and self.debug_scale != 1.0:
+            out = cv2.resize(out, None, fx=self.debug_scale, fy=self.debug_scale,
+                             interpolation=cv2.INTER_NEAREST)
 
         if self.publish_debug:
-            out = overlay
-            if self.debug_scale and self.debug_scale != 1.0:
-                out = cv2.resize(out, None, fx=self.debug_scale, fy=self.debug_scale,
-                                 interpolation=cv2.INTER_NEAREST)
             ok, enc = cv2.imencode('.jpg', out, [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality])
             if ok:
                 out_msg = CompressedImage()
@@ -117,7 +147,42 @@ class LaneDetectNode(Node):
                 out_msg.data = enc.tobytes()
                 self.debug_pub.publish(out_msg)
 
+        self._handle_recording(out)
         self._maybe_log(state)
+
+    def _handle_recording(self, frame):
+        if not self.record_enabled:
+            return
+        if self._want_record and self._writer is None:
+            self._start_writer(frame.shape[1], frame.shape[0])
+        elif not self._want_record and self._writer is not None:
+            self._stop_writer()
+        if self._writer is not None:
+            self._writer.write(frame)
+
+    def _start_writer(self, w, h):
+        try:
+            os.makedirs(self.record_dir, exist_ok=True)
+            stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            self._rec_path = os.path.join(self.record_dir, f'lane_{self.mode}_{stamp}.mp4')
+            self._writer = cv2.VideoWriter(
+                self._rec_path, cv2.VideoWriter_fourcc(*'mp4v'),
+                self.record_fps, (w, h))
+            if not self._writer.isOpened():
+                self.get_logger().error(f'Failed to open VideoWriter: {self._rec_path}')
+                self._writer = None
+                return
+            self.get_logger().info(f'Overlay recording started: {self._rec_path}')
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().error(f'Failed to start overlay recording: {exc}')
+            self._writer = None
+
+    def _stop_writer(self):
+        if self._writer is not None:
+            self._writer.release()
+            self.get_logger().info(f'Overlay recording saved: {self._rec_path}')
+        self._writer = None
+        self._rec_path = None
 
     def _maybe_log(self, s):
         if self._log_period <= 0.0:
@@ -129,12 +194,17 @@ class LaneDetectNode(Node):
 
         def f(v):
             return f'{v:+.2f}' if isinstance(v, (int, float)) else 'n/a'
+        rec = ' REC' if self._writer is not None else ''
         self.get_logger().info(
-            f"[lane] state={s['state']} center={f(s['center_error'])} ema={f(s['ema'])} "
+            f"[lane]{rec} state={s['state']} center={f(s['center_error'])} ema={f(s['ema'])} "
             f"heading={f(s['heading'])}[{s['heading_label']}] conf={s['confidence']:.2f} "
             f"L/R={s['left_conf']:.2f}/{s['right_conf']:.2f}"
             + (' FALLBACK' if s['used_fallback'] else '')
         )
+
+    def destroy_node(self):
+        self._stop_writer()
+        super().destroy_node()
 
 
 def main(args=None):
