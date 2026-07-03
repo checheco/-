@@ -35,6 +35,12 @@ class Cfg:
     hsv_s_max: int = 80
     hsv_v_min: int = 160
     lab_l_min: int = 170
+    # colored-tape lane (e.g. orange line on a white mat). HSV hue band.
+    use_orange: bool = False
+    orange_h_lo: int = 5
+    orange_h_hi: int = 30
+    orange_s_min: int = 90
+    orange_v_min: int = 80
     canny_lo: int = 50
     canny_hi: int = 150
     edge_dilate: int = 2
@@ -82,6 +88,17 @@ PRESETS = {
               heading_method='two_point', split_ref='prev_row'),
     'M6': Cfg(name='M6 Fallback', use_hsv=True, use_lab=False,
               seg_fallback_adaptive=True),
+    # Orange-tape tracks (orange line on a white/light mat). White masks fail;
+    # segment the orange hue band only. Tuned for rslt/bag_20260703_145235.
+    'O1': Cfg(name='O1 Orange', use_hsv=False, use_lab=False, use_orange=True,
+              split_ref='prev_row', roi_top_frac=0.45, min_contour_area=8),
+    'O2': Cfg(name='O2 OrangeCurve', use_hsv=False, use_lab=False, use_orange=True,
+              split_ref='prev_row', roi_top_frac=0.45, min_contour_area=8,
+              do_polyfit=True, curvature=True, use_median=True,
+              heading_method='two_point'),
+    'O3': Cfg(name='O3 OrangeStrict', use_hsv=False, use_lab=False, use_orange=True,
+              split_ref='prev_row', roi_top_frac=0.45, min_contour_area=8,
+              min_aspect=1.8, min_length=12, morph_kernel=5),
 }
 
 
@@ -105,6 +122,12 @@ def _seg_lab(bgr, c):
     return (lab[:, :, 0] >= c.lab_l_min).astype(np.uint8) * 255
 
 
+def _seg_orange(bgr, c):
+    h, s, v = cv2.split(cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV))
+    return ((h >= c.orange_h_lo) & (h <= c.orange_h_hi)
+            & (s >= c.orange_s_min) & (v >= c.orange_v_min)).astype(np.uint8) * 255
+
+
 def _seg_edges(bgr, c):
     gray = cv2.GaussianBlur(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (5, 5), 0)
     return cv2.Canny(gray, c.canny_lo, c.canny_hi)
@@ -122,6 +145,8 @@ def _segmentation(bgr, c):
         masks.append(_seg_hsv(bgr, c))
     if c.use_lab:
         masks.append(_seg_lab(bgr, c))
+    if c.use_orange:
+        masks.append(_seg_orange(bgr, c))
     if not masks:
         masks.append(_seg_hsv(bgr, c))
     mask = masks[0]

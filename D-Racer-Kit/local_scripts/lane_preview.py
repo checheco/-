@@ -11,6 +11,8 @@ Every axis option is toggisable via CLI so you can test many combinations:
         --split prev_row --heading two_point --aspect 2.0 --length 20 \
         --dynamic-roi --per-lane-conf --median
 
+for m in M1 M2 M3 M4 M5 M6; do ../../.venv/bin/python lane_preview.py "../bagfile/bag_20260703_145235_camera_image_compressed.mp4" --mode $m; done
+
 Output: side-by-side panel MP4  [ original+ROI | mask | detection+stats ].
 BEV/IPM is intentionally NOT here (optional / low priority).
 """
@@ -39,6 +41,12 @@ class Cfg:
     hsv_s_max: int = 80
     hsv_v_min: int = 160
     lab_l_min: int = 170
+    # colored-tape lane (e.g. orange line on a white mat). HSV hue band.
+    use_orange: bool = False
+    orange_h_lo: int = 5
+    orange_h_hi: int = 30
+    orange_s_min: int = 90
+    orange_v_min: int = 80
     canny_lo: int = 50
     canny_hi: int = 150
     edge_dilate: int = 2
@@ -86,6 +94,17 @@ PRESETS = {
               heading_method='two_point', split_ref='prev_row'),
     'M6': Cfg(name='M6 Fallback',   use_hsv=True, use_lab=False,
               seg_fallback_adaptive=True),
+    # Orange-tape tracks (orange line on a white/light mat) — white masks fail,
+    # so segment the orange hue band only. Tuned for rslt/bag_20260703_145235.
+    'O1': Cfg(name='O1 Orange', use_hsv=False, use_lab=False, use_orange=True,
+              split_ref='prev_row', roi_top_frac=0.45, min_contour_area=8),
+    'O2': Cfg(name='O2 OrangeCurve', use_hsv=False, use_lab=False, use_orange=True,
+              split_ref='prev_row', roi_top_frac=0.45, min_contour_area=8,
+              do_polyfit=True, curvature=True, use_median=True,
+              heading_method='two_point'),
+    'O3': Cfg(name='O3 OrangeStrict', use_hsv=False, use_lab=False, use_orange=True,
+              split_ref='prev_row', roi_top_frac=0.45, min_contour_area=8,
+              min_aspect=1.8, min_length=12, morph_kernel=5),
 }
 
 
@@ -101,6 +120,12 @@ def seg_hsv_white(bgr, c):
 def seg_lab_l(bgr, c):
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
     return (lab[:, :, 0] >= c.lab_l_min).astype(np.uint8) * 255
+
+
+def seg_orange(bgr, c):
+    h, s, v = cv2.split(cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV))
+    return ((h >= c.orange_h_lo) & (h <= c.orange_h_hi)
+            & (s >= c.orange_s_min) & (v >= c.orange_v_min)).astype(np.uint8) * 255
 
 
 def seg_edges(bgr, c):
@@ -121,6 +146,8 @@ def segmentation(bgr, c):
         masks.append(seg_hsv_white(bgr, c))
     if c.use_lab:
         masks.append(seg_lab_l(bgr, c))
+    if c.use_orange:
+        masks.append(seg_orange(bgr, c))
     if not masks:
         masks.append(seg_hsv_white(bgr, c))
     mask = masks[0]
@@ -448,6 +475,11 @@ def main():
     ap.add_argument('--per-lane-conf', action='store_true')
     ap.add_argument('--median', action='store_true')
     ap.add_argument('--polyfit', action='store_true')
+    ap.add_argument('--orange', action='store_true', help='enable orange hue mask')
+    ap.add_argument('--orange-h', type=int, nargs=2, metavar=('LO', 'HI'),
+                    help='orange hue band (OpenCV H 0-180)')
+    ap.add_argument('--orange-s-min', type=int, help='orange min saturation')
+    ap.add_argument('--orange-v-min', type=int, help='orange min value')
     ap.add_argument('--output')
     args = ap.parse_args()
 
@@ -473,6 +505,14 @@ def main():
         ov['use_median'] = True
     if args.polyfit:
         ov['do_polyfit'] = True
+    if args.orange:
+        ov['use_orange'] = True
+    if args.orange_h:
+        ov['orange_h_lo'], ov['orange_h_hi'] = args.orange_h
+    if args.orange_s_min is not None:
+        ov['orange_s_min'] = args.orange_s_min
+    if args.orange_v_min is not None:
+        ov['orange_v_min'] = args.orange_v_min
     if ov:
         cfg = replace(cfg, **ov)
 
