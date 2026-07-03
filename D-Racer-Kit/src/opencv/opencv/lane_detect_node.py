@@ -18,6 +18,7 @@ Params:
   mode (M1..M6) + per-axis overrides, debug_scale, jpeg_quality, log_hz,
   record (bool), record_dir, record_fps.
 """
+import csv
 import os
 from datetime import datetime
 
@@ -100,6 +101,11 @@ class LaneDetectNode(Node):
         self._want_record = False
         self._writer = None
         self._rec_path = None
+        self._csv_file = None
+        self._csv_writer = None
+        # latest MANUAL joystick command (ground-truth for control design)
+        self._joy_steering = 0.0
+        self._joy_throttle = 0.0
 
         image_qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST, depth=10,
@@ -122,8 +128,11 @@ class LaneDetectNode(Node):
         )
 
     def joystick_callback(self, msg: Joystick):
-        # Mirror the START-button recording flag from joystick_node.
+        # Mirror the START-button recording flag from joystick_node, and capture
+        # the manual steering/throttle command as ground truth for control design.
         self._want_record = bool(msg.is_recording)
+        self._joy_steering = float(msg.control_msg.steering)
+        self._joy_throttle = float(msg.control_msg.throttle)
 
     def image_callback(self, msg: CompressedImage):
         frame = cv2.imdecode(np.frombuffer(msg.data, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -147,10 +156,11 @@ class LaneDetectNode(Node):
                 out_msg.data = enc.tobytes()
                 self.debug_pub.publish(out_msg)
 
-        self._handle_recording(out)
+        frame_t = msg.header.stamp.sec + msg.header.stamp.nanosec / 1e9
+        self._handle_recording(out, state, frame_t)
         self._maybe_log(state)
 
-    def _handle_recording(self, frame):
+    def _handle_recording(self, frame, state, frame_t):
         if not self.record_enabled:
             return
         if self._want_record and self._writer is None:
@@ -159,6 +169,21 @@ class LaneDetectNode(Node):
             self._stop_writer()
         if self._writer is not None:
             self._writer.write(frame)
+            self._log_row(state, frame_t)
+
+    def _log_row(self, s, frame_t):
+        if self._csv_writer is None:
+            return
+
+        def n(v):
+            return '' if v is None else round(float(v), 4)
+        # per-frame: perception state paired with the MANUAL joystick command
+        self._csv_writer.writerow([
+            round(frame_t, 4), n(s['center_error']), n(s['ema']), n(s['heading']),
+            s['heading_label'], round(s['confidence'], 3),
+            round(s['left_conf'], 3), round(s['right_conf'], 3), s['state'],
+            round(self._joy_steering, 4), round(self._joy_throttle, 4),
+        ])
 
     def _start_writer(self, w, h):
         try:
@@ -172,17 +197,31 @@ class LaneDetectNode(Node):
                 self.get_logger().error(f'Failed to open VideoWriter: {self._rec_path}')
                 self._writer = None
                 return
-            self.get_logger().info(f'Overlay recording started: {self._rec_path}')
+            csv_path = os.path.splitext(self._rec_path)[0] + '.csv'
+            self._csv_file = open(csv_path, 'w', newline='', encoding='utf-8')
+            self._csv_writer = csv.writer(self._csv_file)
+            self._csv_writer.writerow([
+                'frame_time', 'center_error', 'ema', 'heading', 'heading_label',
+                'confidence', 'left_conf', 'right_conf', 'state',
+                'manual_steering', 'manual_throttle',
+            ])
+            self.get_logger().info(f'Overlay recording started: {self._rec_path} (+ .csv)')
         except Exception as exc:  # noqa: BLE001
             self.get_logger().error(f'Failed to start overlay recording: {exc}')
             self._writer = None
+            self._csv_file = None
+            self._csv_writer = None
 
     def _stop_writer(self):
         if self._writer is not None:
             self._writer.release()
-            self.get_logger().info(f'Overlay recording saved: {self._rec_path}')
+            self.get_logger().info(f'Overlay recording saved: {self._rec_path} (+ .csv)')
+        if self._csv_file is not None:
+            self._csv_file.close()
         self._writer = None
         self._rec_path = None
+        self._csv_file = None
+        self._csv_writer = None
 
     def _maybe_log(self, s):
         if self._log_period <= 0.0:
